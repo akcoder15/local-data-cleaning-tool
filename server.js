@@ -2,7 +2,7 @@ import express from 'express'
 import OpenAI from 'openai'
 import multer from 'multer'
 import { randomUUID } from 'node:crypto'
-import { mkdir, unlink } from 'node:fs/promises'
+import { mkdir, rm, unlink } from 'node:fs/promises'
 import path from 'node:path'
 import { DuckDBInstance } from '@duckdb/node-api'
 import { inferDateFormats } from './dateFormats.js'
@@ -20,6 +20,7 @@ const MAX_MODEL_STEPS = 10
 const MAX_FIX_ATTEMPTS = 3
 const MAX_JOBS_KEPT = 5
 const MAX_ACTIVE_JOBS = 3
+const CLEANED_TTL_MS = Number(process.env.CLEANED_TTL_MS ?? 30 * 60 * 1000)
 const PUBLIC_DIR = path.join(PROJECT_DIR, 'public')
 const UPLOAD_DIR = path.join(PROJECT_DIR, 'uploads')
 const CLEANED_DIR = path.join(PROJECT_DIR, 'cleaned')
@@ -51,8 +52,14 @@ const client = new OpenAI({
 
 const instance = await DuckDBInstance.create(':memory:')
 const connection = await instance.connect()
-await mkdir(UPLOAD_DIR, { recursive: true })
-await mkdir(CLEANED_DIR, { recursive: true })
+// Files left by an earlier run (a crash, a stop mid-job) hold users' data that nothing will ever clean up.
+async function emptyFolder(directory) {
+    await rm(directory, { recursive: true, force: true })
+    await mkdir(directory, { recursive: true })
+}
+
+await emptyFolder(UPLOAD_DIR)
+await emptyFolder(CLEANED_DIR)
 await lockDownFileAccess(connection, [UPLOAD_DIR, CLEANED_DIR])
 
 // ---------------------------------------------------------------- prompts
@@ -353,7 +360,7 @@ const isFinished = (job) => job.status === 'done' || job.status === 'error'
 const activeJobCount = () => [...jobs.values()].filter((job) => !isFinished(job)).length
 
 function createJob() {
-    const job = { id: randomUUID(), status: 'queued', stage: 'Queued', applied: [], skipped: [], preview: null, error: null }
+    const job = { id: randomUUID(), status: 'queued', stage: 'Queued', applied: [], skipped: [], preview: null, error: null, expired: false }
     jobs.set(job.id, job)
     // Only finished jobs are dropped (oldest first); a queued or running job must stay reachable for its page.
     const finished = [...jobs.values()].filter(isFinished)
@@ -365,6 +372,12 @@ function createJob() {
 }
 
 const cleanedPath = (jobId) => path.resolve(CLEANED_DIR, `${jobId}.csv`)
+
+// The cleaned CSV is deleted some time after the job finishes so users' data does not pile up on disk.
+function expireJob(job) {
+    job.expired = true
+    unlink(cleanedPath(job.id)).catch(() => {})
+}
 
 async function runJob(job, uploadedPath) {
     try {
@@ -388,6 +401,7 @@ async function runJob(job, uploadedPath) {
         await connection.run(`COPY data TO '${toDuckPath(cleanedPath(job.id))}' (FORMAT CSV, HEADER);`)
         job.status = 'done'
         job.stage = 'Done'
+        setTimeout(() => expireJob(job), CLEANED_TTL_MS).unref()
     } catch (error) {
         console.error(error)
         job.status = 'error'
@@ -441,6 +455,7 @@ app.get('/api/jobs/:id', (req, res) => {
 
 app.get('/api/jobs/:id/download', (req, res) => {
     const job = jobs.get(req.params.id)
+    if (job?.expired) return res.status(410).json({ error: 'This cleaned file has expired; upload the file again' })
     if (!job || job.status !== 'done') return res.status(404).json({ error: 'No cleaned file for this job' })
     res.download(cleanedPath(job.id), 'cleaned.csv')
 })
