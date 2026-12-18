@@ -13,6 +13,7 @@ const PORT = Number(process.env.PORT ?? 8000)
 // Loopback only: the tool has no login, so it must not be reachable from the network unless HOST says so.
 const HOST = process.env.HOST ?? '127.0.0.1'
 const MODEL = process.env.OLLAMA_MODEL ?? 'qwen2.5-coder:3b'
+const MODEL_TIMEOUT_MS = Number(process.env.MODEL_TIMEOUT_MS ?? 120000)
 const PREVIEW_ROWS = 5
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 const MAX_MODEL_STEPS = 10
@@ -41,7 +42,10 @@ const upload = multer({
 const client = new OpenAI({
     // 127.0.0.1, not localhost: here localhost resolves to the Windows Ollama (::1), while the CLI and qwen2.5-coder live behind 127.0.0.1 (WSL).
     baseURL: process.env.OLLAMA_BASE_URL ?? 'http://127.0.0.1:11434/v1',
-    apiKey: 'ollama'
+    apiKey: 'ollama',
+    // A hung model call would block every queued upload; the client's default is 10 minutes and 2 retries.
+    timeout: MODEL_TIMEOUT_MS,
+    maxRetries: 0
 })
 
 const instance = await DuckDBInstance.create(':memory:')
