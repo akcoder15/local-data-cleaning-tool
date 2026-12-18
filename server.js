@@ -142,14 +142,17 @@ async function profileColumn({ column_name: name, column_type: type }) {
     return profile
 }
 
-async function profileTable() {
+async function countRows() {
     const [{ total }] = await queryJson('SELECT count(*) AS total FROM data;')
     const [{ distinct_rows }] = await queryJson('SELECT count(*) AS distinct_rows FROM (SELECT DISTINCT * FROM data);')
+    return { rows: Number(total), duplicate_rows: Number(total) - Number(distinct_rows) }
+}
+
+async function profileTable() {
     const columns = await queryJson('DESCRIBE data;')
     return {
         table: 'data',
-        rows: Number(total),
-        duplicate_rows: Number(total) - Number(distinct_rows),
+        ...(await countRows()),
         columns: await Promise.all(columns.map(profileColumn))
     }
 }
@@ -291,8 +294,7 @@ async function runRuleBasedCleaning(job) {
     for (const name of await textColumns()) await run(await caseStep(name))
     for (const name of await textColumns()) await run(await numericTextStep(name))
 
-    const profile = await profileTable()
-    if (profile.duplicate_rows > 0) await run(dedupeStep)
+    if ((await countRows()).duplicate_rows > 0) await run(dedupeStep)
 }
 
 // ---------------------------------------------------------------- model calls
