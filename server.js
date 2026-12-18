@@ -6,6 +6,7 @@ import { mkdir, unlink } from 'node:fs/promises'
 import path from 'node:path'
 import { DuckDBInstance } from '@duckdb/node-api'
 import { inferDateFormats } from './dateFormats.js'
+import { isSafeSql, findViolation } from './sqlGuard.js'
 
 const PORT = 8000
 const MODEL = 'qwen2.5-coder:3b'
@@ -55,17 +56,6 @@ Keep the original intent. Use DuckDB syntax only. Do not add new statements.`
 
 const NOT_ALLOWED_MESSAGE =
     'Rejected: only a single UPDATE data, DELETE FROM data, ALTER TABLE data or CREATE OR REPLACE TABLE data AS statement is allowed'
-
-// ---------------------------------------------------------------- SQL safety
-
-// Model-generated SQL may only modify the `data` table.
-const ALLOWED_SQL = /^(UPDATE data\b|DELETE FROM data\b|ALTER TABLE data\b|CREATE OR REPLACE TABLE data AS\b)/i
-const FORBIDDEN_SQL = /\b(read_\w+|copy|attach|detach|install|load|export|import|pragma|glob|httpfs|data_backup)\b/i
-
-function isSafeSql(sql) {
-    const statement = sql.trim().replace(/;$/, '')
-    return ALLOWED_SQL.test(statement) && !statement.includes(';') && !FORBIDDEN_SQL.test(statement)
-}
 
 function parseModelJson(modelOutput) {
     const json = modelOutput
@@ -276,9 +266,6 @@ async function runRuleBasedCleaning(job) {
 // ---------------------------------------------------------------- guard against valid-but-wrong SQL
 
 const NUMERIC_TYPE = /^(TINYINT|SMALLINT|INTEGER|BIGINT|HUGEINT|FLOAT|DOUBLE|DECIMAL)/
-const TEXT_GROWTH_LIMIT = 1.25
-const MEAN_SHIFT_LIMIT = 2
-
 async function tableMetrics(table) {
     const columns = await queryJson(`DESCRIBE ${table};`)
     const selects = ['count(*) AS rows']
@@ -300,33 +287,6 @@ async function tableMetrics(table) {
         }
     })
     return metrics
-}
-
-// Returns a message describing what the step broke, or null when the step looks safe.
-function findViolation(before, after, sql) {
-    const kind = sql.trim().split(/\s+/)[0].toUpperCase()
-    if (kind !== 'DELETE' && kind !== 'CREATE' && after.rows !== before.rows) {
-        return `Row count changed from ${before.rows} to ${after.rows}; only DELETE or CREATE OR REPLACE TABLE may change rows`
-    }
-    if (kind === 'ALTER') return null
-
-    for (const [name, was] of Object.entries(before.columns)) {
-        const now = after.columns[name]
-        if (!now) return `Column "${name}" was removed`
-        if (now.nulls > was.nulls) {
-            return `Column "${name}" gained ${now.nulls - was.nulls} NULL values; never replace existing values with NULL`
-        }
-        if (was.meanLength && now.meanLength > was.meanLength * TEXT_GROWTH_LIMIT) {
-            return `Values in "${name}" got longer (average length ${was.meanLength.toFixed(1)} to ${now.meanLength.toFixed(1)}); do not append or duplicate text`
-        }
-        if (was.mean && now.mean !== null) {
-            const ratio = now.mean / was.mean
-            if (ratio > MEAN_SHIFT_LIMIT || ratio < 1 / MEAN_SHIFT_LIMIT) {
-                return `The average of "${name}" changed from ${was.mean.toFixed(3)} to ${now.mean.toFixed(3)}; numeric values were scaled or altered`
-            }
-        }
-    }
-    return null
 }
 
 // Runs sql; restores the table and returns the problem if it fails or breaks the guard.
