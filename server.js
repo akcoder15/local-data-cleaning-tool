@@ -219,13 +219,14 @@ function unsureShapeCondition(column, shape) {
     return `(regexp_matches(${column}, '${shape.pattern}') AND ${a} <= 12 AND ${b} <= 12 AND ${a} <> ${b})`
 }
 
-// Returns the steps that turn a date-like text column into a DATE column; an empty list if it is not a date column.
+// Returns the steps that turn a date-like text column into a DATE (or TIMESTAMP) column; an empty list if it is not a date column.
 async function dateSteps(name) {
     const column = quote(name)
     const values = (await queryJson(
         `SELECT DISTINCT ${column} AS value FROM data WHERE ${column} IS NOT NULL LIMIT ${MAX_DATE_INFERENCE_VALUES};`
     )).map((row) => row.value)
-    const { formats, shapes } = inferDateFormats(values)
+    const { formats, shapes, hasTime } = inferDateFormats(values)
+    const targetType = hasTime ? 'TIMESTAMP' : 'DATE'
     const parsed = `try_strptime(${column}, [${formats.map((format) => `'${format}'`).join(', ')}])`
 
     const [{ parseable, filled }] = await queryJson(
@@ -264,8 +265,8 @@ async function dateSteps(name) {
     if (Number(unparseable) > 0) notes.push(`${unparseable} unparseable value${Number(unparseable) === 1 ? '' : 's'} set to NULL`)
 
     steps.push({
-        reason: `Parse ${name} as dates: ${notes.join('; ')}`,
-        sql: `ALTER TABLE data ALTER COLUMN ${column} TYPE DATE USING CAST(${parsed} AS DATE);`
+        reason: `Parse ${name} as ${hasTime ? 'timestamps' : 'dates'}: ${notes.join('; ')}`,
+        sql: `ALTER TABLE data ALTER COLUMN ${column} TYPE ${targetType} USING CAST(${parsed} AS ${targetType});`
     })
     return steps
 }
