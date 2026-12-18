@@ -8,18 +8,21 @@ import { DuckDBInstance } from '@duckdb/node-api'
 import { inferDateFormats } from './dateFormats.js'
 import { isSafeSql, findViolation } from './sqlGuard.js'
 
-const PORT = 8000
-const MODEL = 'qwen2.5-coder:3b'
+const PROJECT_DIR = import.meta.dirname
+const PORT = Number(process.env.PORT ?? 8000)
+const MODEL = process.env.OLLAMA_MODEL ?? 'qwen2.5-coder:3b'
 const PREVIEW_ROWS = 5
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 const MAX_MODEL_STEPS = 10
 const MAX_FIX_ATTEMPTS = 3
 const MAX_JOBS_KEPT = 5
-const CLEANED_DIR = 'cleaned'
+const PUBLIC_DIR = path.join(PROJECT_DIR, 'public')
+const UPLOAD_DIR = path.join(PROJECT_DIR, 'uploads')
+const CLEANED_DIR = path.join(PROJECT_DIR, 'cleaned')
 
 const app = express()
 const upload = multer({
-    dest: 'uploads/',
+    dest: UPLOAD_DIR,
     limits: { fileSize: MAX_UPLOAD_BYTES },
     fileFilter: (req, file, callback) =>
         callback(path.extname(file.originalname).toLowerCase() === '.csv' ? null : new Error('Only .csv files are accepted'), true)
@@ -27,7 +30,7 @@ const upload = multer({
 
 const client = new OpenAI({
     // 127.0.0.1, not localhost: here localhost resolves to the Windows Ollama (::1), while the CLI and qwen2.5-coder live behind 127.0.0.1 (WSL).
-    baseURL: 'http://127.0.0.1:11434/v1',
+    baseURL: process.env.OLLAMA_BASE_URL ?? 'http://127.0.0.1:11434/v1',
     apiKey: 'ollama'
 })
 
@@ -413,7 +416,7 @@ async function runJob(job, uploadedPath) {
 
 // ---------------------------------------------------------------- routes
 
-app.use(express.static('public'))
+app.use(express.static(PUBLIC_DIR))
 
 app.post('/api/upload', upload.single('file'), (req, res) => {
     if (!req.file) return res.status(400).json({ error: 'No file uploaded' })
