@@ -10,6 +10,8 @@ const statusText = document.getElementById('status')
 const results = document.getElementById('results')
 const appliedCount = document.getElementById('applied-count')
 const appliedList = document.getElementById('applied-list')
+const findingsBlock = document.getElementById('findings')
+const findingsList = document.getElementById('findings-list')
 const skippedBlock = document.getElementById('skipped')
 const skippedList = document.getElementById('skipped-list')
 const previewTable = document.getElementById('preview')
@@ -53,6 +55,9 @@ function renderSteps(job) {
     item.append(element('span', step.source, 'tag'))
     return item
   }))
+
+  findingsBlock.hidden = job.findings.length === 0
+  findingsList.replaceChildren(...job.findings.map((finding) => element('li', finding)))
 
   skippedBlock.hidden = job.skipped.length === 0
   skippedList.replaceChildren(...job.skipped.map((step) => {

@@ -7,6 +7,7 @@ import path from 'node:path'
 import { DuckDBInstance } from '@duckdb/node-api'
 import { inferDateFormats } from './dateFormats.js'
 import { isSafeSql, runGuarded, toDuckPath, lockDownFileAccess } from './sqlGuard.js'
+import { findSuspiciousValues } from './findings.js'
 
 const PROJECT_DIR = import.meta.dirname
 const PORT = Number(process.env.PORT ?? 8000)
@@ -365,7 +366,7 @@ const isFinished = (job) => job.status === 'done' || job.status === 'error'
 const activeJobCount = () => [...jobs.values()].filter((job) => !isFinished(job)).length
 
 function createJob() {
-    const job = { id: randomUUID(), status: 'queued', stage: 'Queued', applied: [], skipped: [], preview: null, error: null, expired: false }
+    const job = { id: randomUUID(), status: 'queued', stage: 'Queued', applied: [], skipped: [], findings: [], preview: null, error: null, expired: false }
     jobs.set(job.id, job)
     // Only finished jobs are dropped (oldest first); a queued or running job must stay reachable for its page.
     const finished = [...jobs.values()].filter(isFinished)
@@ -400,6 +401,14 @@ async function runJob(job, uploadedPath) {
             // The rule-based result is still good; losing it because the model is down would waste the whole run.
             console.error(error)
             job.skipped.push({ reason: 'Model cleaning failed; only the rule-based steps were applied', error: error.message })
+        }
+
+        job.stage = 'Checking for suspicious values'
+        try {
+            job.findings = await findSuspiciousValues(connection)
+        } catch (error) {
+            // Findings are advisory; a failure here must not lose the cleaned file.
+            console.error(error)
         }
 
         job.preview = await queryJson(`SELECT * FROM data LIMIT ${PREVIEW_ROWS};`)
