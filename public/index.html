@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DataPriv</title>
+<link rel="stylesheet" href="index.css">
+</head>
+<body>
+<main>
+  <h1>Upload a file</h1>
+  <p class="subtitle">Drop a file here or browse from your device.</p>
+
+  <label class="dropzone" id="dropzone">
+    <input type="file" id="file-input">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M12 16V4m0 0L7 9m5-5 5 5M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>
+    </svg>
+    <strong>Choose a file</strong>
+    <span>or drag and drop it here</span>
+  </label>
+
+  <div class="file" id="file">
+    <span class="file-name" id="file-name"></span>
+    <span class="file-size" id="file-size"></span>
+  </div>
+
+  <button id="upload" disabled>Upload</button>
+  <p class="status" id="status" role="status"></p>
+</main>
+<script src="index.js"></script>
+</body>
+</html>
