@@ -3,6 +3,7 @@ import multer from 'multer'
 import { unlink } from 'node:fs/promises'
 import path from 'node:path'
 import { DuckDBInstance } from '@duckdb/node-api'
+import { inferDateFormats } from './dateFormats.js'
 
 const PORT = 8000
 const PREVIEW_ROWS = 5
@@ -126,6 +127,68 @@ async function numericTextStep(name) {
     }
 }
 
+const MIN_DATE_SHARE = 0.5
+const MAX_UNSURE_ROW_SHARE = 0.2
+const MAX_DATE_INFERENCE_VALUES = 20000
+
+// Rows whose date reads two ways (both parts 12 or less, different) in a shape whose order the data does not prove.
+function unsureShapeCondition(column, shape) {
+    const part = (group) => `TRY_CAST(regexp_extract(${column}, '${shape.pattern}', ${group}) AS INTEGER)`
+    const [a, b] = [part(shape.aGroup), part(shape.bGroup)]
+    return `(regexp_matches(${column}, '${shape.pattern}') AND ${a} <= 12 AND ${b} <= 12 AND ${a} <> ${b})`
+}
+
+// Returns the steps that turn a date-like text column into a DATE column; an empty list if it is not a date column.
+async function dateSteps(name) {
+    const column = quote(name)
+    const values = (await queryJson(
+        `SELECT DISTINCT ${column} AS value FROM data WHERE ${column} IS NOT NULL LIMIT ${MAX_DATE_INFERENCE_VALUES};`
+    )).map((row) => row.value)
+    const { formats, shapes } = inferDateFormats(values)
+    const parsed = `try_strptime(${column}, [${formats.map((format) => `'${format}'`).join(', ')}])`
+
+    const [{ parseable, filled }] = await queryJson(
+        `SELECT count(${parsed}) AS parseable, count(${column}) AS filled FROM data;`
+    )
+    if (Number(parseable) === 0 || Number(parseable) / Number(filled) < MIN_DATE_SHARE) return []
+
+    const unproven = shapes.filter((shape) => !shape.proven)
+    const unsureCondition = unproven.map((shape) => unsureShapeCondition(column, shape)).join(' OR ')
+    const steps = []
+    let keptAmbiguous = 0
+
+    let remainingFilter = ''
+    if (unsureCondition) {
+        const [{ unsure, total }] = await queryJson(
+            `SELECT count(*) FILTER (WHERE COALESCE(${unsureCondition}, false)) AS unsure, count(*) AS total FROM data;`
+        )
+        if (Number(unsure) > 0 && Number(unsure) / Number(total) <= MAX_UNSURE_ROW_SHARE) {
+            steps.push({
+                reason: `Remove ${unsure} row${Number(unsure) === 1 ? '' : 's'} with an ambiguous ${name} date (${unproven.map((shape) => shape.note).join('; ')})`,
+                sql: `DELETE FROM data WHERE COALESCE(${unsureCondition}, false);`
+            })
+            remainingFilter = `WHERE NOT COALESCE(${unsureCondition}, false)`
+        } else {
+            keptAmbiguous = Number(unsure)
+        }
+    }
+
+    const [{ unparseable }] = await queryJson(
+        `SELECT count(${column}) - count(${parsed}) AS unparseable FROM data ${remainingFilter};`
+    )
+    const notes = shapes.map((shape) => shape.note)
+    if (keptAmbiguous > 0) {
+        notes.push(`${keptAmbiguous} ambiguous values kept because they are over ${MAX_UNSURE_ROW_SHARE * 100}% of rows, read with the assumed order`)
+    }
+    if (Number(unparseable) > 0) notes.push(`${unparseable} unparseable value${Number(unparseable) === 1 ? '' : 's'} set to NULL`)
+
+    steps.push({
+        reason: `Parse ${name} as dates: ${notes.join('; ')}`,
+        sql: `ALTER TABLE data ALTER COLUMN ${column} TYPE DATE USING CAST(${parsed} AS DATE);`
+    })
+    return steps
+}
+
 const dedupeStep = {
     reason: 'Remove exact duplicate rows',
     sql: 'CREATE OR REPLACE TABLE data AS SELECT DISTINCT * FROM data;'
@@ -139,6 +202,9 @@ async function runRuleBasedCleaning(applied) {
     }
 
     for (const name of await textColumns()) await run(await trimStep(name))
+    for (const name of await textColumns()) {
+        for (const step of await dateSteps(name)) await run(step)
+    }
     for (const name of await textColumns()) await run(await caseStep(name))
     for (const name of await textColumns()) await run(await numericTextStep(name))
 
