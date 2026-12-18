@@ -159,8 +159,9 @@ const NUMBER_WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'sev
 const MAX_CASE_VARIANT_COLUMN_DISTINCT = 50
 const MIN_NUMERIC_SHARE = 0.5
 
+// Whole words only: replacing inside words would turn 'phone' into 'ph1'.
 const wordsToDigits = (expression) =>
-    NUMBER_WORDS.reduce((sql, word, digit) => `REPLACE(${sql}, '${word}', '${digit}')`, expression)
+    NUMBER_WORDS.reduce((sql, word, digit) => `REGEXP_REPLACE(${sql}, '\\b${word}\\b', '${digit}', 'g')`, expression)
 
 async function textColumns() {
     const columns = await queryJson('DESCRIBE data;')
@@ -193,10 +194,13 @@ async function caseStep(name) {
 
 async function numericTextStep(name) {
     const column = quote(name)
-    const [{ castable, filled }] = await queryJson(
-        `SELECT count(TRY_CAST(${column} AS DOUBLE)) AS castable, count(${column}) AS filled FROM data;`
+    const [{ castable, filled, zero_padded }] = await queryJson(
+        `SELECT count(TRY_CAST(${column} AS DOUBLE)) AS castable, count(${column}) AS filled,
+            count(*) FILTER (WHERE regexp_matches(${column}, '^0[0-9]+$')) AS zero_padded FROM data;`
     )
     if (Number(castable) === 0 || Number(castable) / Number(filled) < MIN_NUMERIC_SHARE) return null
+    // Zero-padded digits (zip codes, product codes) are identifiers; as numbers they would lose their zeros.
+    if (Number(zero_padded) > 0) return null
     const digits = `TRY_CAST(REGEXP_REPLACE(${wordsToDigits(`LOWER(${column})`)}, '[^0-9.-]', '', 'g') AS DOUBLE)`
     return {
         reason: `Convert ${name} from text to a number`,
