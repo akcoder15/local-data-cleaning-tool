@@ -6,7 +6,7 @@ import { mkdir, unlink } from 'node:fs/promises'
 import path from 'node:path'
 import { DuckDBInstance } from '@duckdb/node-api'
 import { inferDateFormats } from './dateFormats.js'
-import { isSafeSql, findViolation, toDuckPath, lockDownFileAccess } from './sqlGuard.js'
+import { isSafeSql, runGuarded, toDuckPath, lockDownFileAccess } from './sqlGuard.js'
 
 const PROJECT_DIR = import.meta.dirname
 const PORT = Number(process.env.PORT ?? 8000)
@@ -267,48 +267,6 @@ async function runRuleBasedCleaning(job) {
     if (profile.duplicate_rows > 0) await run(dedupeStep)
 }
 
-// ---------------------------------------------------------------- guard against valid-but-wrong SQL
-
-const NUMERIC_TYPE = /^(TINYINT|SMALLINT|INTEGER|BIGINT|HUGEINT|FLOAT|DOUBLE|DECIMAL)/
-async function tableMetrics(table) {
-    const columns = await queryJson(`DESCRIBE ${table};`)
-    const selects = ['count(*) AS rows']
-    columns.forEach(({ column_name: name, column_type: type }, index) => {
-        const column = quote(name)
-        selects.push(`count(*) - count(${column}) AS nulls_${index}`)
-        if (type === 'VARCHAR') selects.push(`avg(length(${column})) AS length_${index}`)
-        else if (NUMERIC_TYPE.test(type)) selects.push(`avg(${column}) AS mean_${index}`)
-    })
-    const [row] = await queryJson(`SELECT ${selects.join(', ')} FROM ${table};`)
-
-    const metrics = { rows: Number(row.rows), columns: {} }
-    columns.forEach(({ column_name: name }, index) => {
-        const toNumber = (value) => (value === null || value === undefined ? null : Number(value))
-        metrics.columns[name] = {
-            nulls: Number(row[`nulls_${index}`]),
-            meanLength: toNumber(row[`length_${index}`]),
-            mean: toNumber(row[`mean_${index}`])
-        }
-    })
-    return metrics
-}
-
-// Runs sql; restores the table and returns the problem if it fails or breaks the guard.
-async function runGuarded(sql) {
-    await connection.run('CREATE OR REPLACE TABLE data_backup AS SELECT * FROM data;')
-    try {
-        const before = await tableMetrics('data_backup')
-        await connection.run(sql)
-        const violation = findViolation(before, await tableMetrics('data'), sql)
-        if (!violation) return null
-        await connection.run('CREATE OR REPLACE TABLE data AS SELECT * FROM data_backup;')
-        return `Violation: ${violation}`
-    } catch (error) {
-        await connection.run('CREATE OR REPLACE TABLE data AS SELECT * FROM data_backup;')
-        return error.message
-    }
-}
-
 // ---------------------------------------------------------------- model calls
 
 async function requestCleaningSteps(profile) {
@@ -354,7 +312,7 @@ async function runStepWithRetries(step) {
             lastError = NOT_ALLOWED_MESSAGE
             continue
         }
-        const problem = await runGuarded(sql)
+        const problem = await runGuarded(connection, sql)
         if (!problem) return { ok: true, sql, retries: attempt }
         lastError = problem
     }

@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { DuckDBInstance } from '@duckdb/node-api'
-import { isSafeSql, findViolation, lockDownFileAccess, toDuckPath } from '../sqlGuard.js'
+import { isSafeSql, findViolation, runGuarded, lockDownFileAccess, toDuckPath } from '../sqlGuard.js'
 
 test('isSafeSql accepts a single statement that modifies data', () => {
     assert.equal(isSafeSql("UPDATE data SET country = 'USA' WHERE country = 'U.S.A'"), true)
@@ -84,4 +84,57 @@ test('findViolation rejects removed columns, new NULLs, longer text and shifted 
     assert.match(findViolation(before, metrics(100, { name: column({ nulls: 4, meanLength: 5 }), price: column({ mean: 10 }) }), 'UPDATE data SET a = 1'), /gained 4 NULL/)
     assert.match(findViolation(before, metrics(100, { name: column({ meanLength: 10 }), price: column({ mean: 10 }) }), 'UPDATE data SET a = 1'), /got longer/)
     assert.match(findViolation(before, metrics(100, { name: column({ meanLength: 5 }), price: column({ mean: 0.1 }) }), 'UPDATE data SET a = 1'), /average of "price"/)
+})
+
+test('findViolation rejects steps that add rows or remove most of them', () => {
+    const before = metrics(100, { name: column() })
+    const rows = (count) => metrics(count, { name: column() })
+    assert.match(findViolation(before, rows(150), 'CREATE OR REPLACE TABLE data AS SELECT 1'), /grew from 100 to 150/)
+    assert.match(findViolation(before, rows(70), 'DELETE FROM data WHERE a = 1'), /Removed 30 of 100/)
+    assert.match(findViolation(before, rows(10), 'CREATE OR REPLACE TABLE data AS SELECT 1'), /Removed 90 of 100/)
+    assert.equal(findViolation(before, rows(80), 'DELETE FROM data WHERE a = 1'), null)
+})
+
+test('findViolation checks ALTER like any other step', () => {
+    const before = metrics(100, { name: column({ meanLength: 5 }), empty: column({ nulls: 100 }) })
+    const alter = 'ALTER TABLE data ALTER name TYPE INTEGER'
+    assert.match(findViolation(before, metrics(100, { empty: column({ nulls: 100 }) }), alter), /Column "name" was removed/)
+    assert.match(findViolation(before, metrics(100, { name: column({ nulls: 100 }), empty: column({ nulls: 100 }) }), alter), /gained 100 NULL/)
+    assert.equal(findViolation(before, metrics(100, { name: column({ mean: 3 }) }), 'ALTER TABLE data DROP COLUMN empty'), null)
+})
+
+test('runGuarded applies safe steps and restores the table after unsafe ones', async () => {
+    const connection = await (await DuckDBInstance.create(':memory:')).connect()
+    const count = async () => Number((await connection.runAndReadAll('SELECT count(*) AS n FROM data')).getRowObjectsJson()[0].n)
+    const columns = async () => (await connection.runAndReadAll('DESCRIBE data')).getRowObjectsJson().map((row) => `${row.column_name}:${row.column_type}`)
+    const reset = () => connection.run(`CREATE OR REPLACE TABLE data AS SELECT i AS id,
+        CASE WHEN i % 2 = 0 THEN 'in' ELSE 'us' END AS country, 'n' || i AS name, i * 10 AS price, CAST(NULL AS VARCHAR) AS empty_col
+        FROM range(1, 101) t(i)`)
+
+    const rejected = [
+        ['DELETE FROM data', /Removed 100 of 100/],
+        ['ALTER TABLE data DROP COLUMN country', /Column "country" was removed/],
+        ['ALTER TABLE data ALTER name TYPE INTEGER USING TRY_CAST(name AS INTEGER)', /gained 100 NULL/],
+        ['CREATE OR REPLACE TABLE data AS SELECT * FROM data LIMIT 10', /Removed 90 of 100/],
+        ['CREATE OR REPLACE TABLE data AS SELECT * FROM data UNION ALL SELECT * FROM data', /grew from 100 to 200/]
+    ]
+    for (const [sql, expected] of rejected) {
+        await reset()
+        const original = await columns()
+        assert.match(await runGuarded(connection, sql), expected, sql)
+        assert.equal(await count(), 100, `${sql} left the table changed`)
+        assert.deepEqual(await columns(), original, `${sql} left the columns changed`)
+    }
+
+    const accepted = [
+        ['UPDATE data SET country = upper(country)', 100],
+        ['DELETE FROM data WHERE id <= 2', 98],
+        ['ALTER TABLE data ALTER price TYPE DOUBLE', 100],
+        ['ALTER TABLE data DROP COLUMN empty_col', 100]
+    ]
+    for (const [sql, rows] of accepted) {
+        await reset()
+        assert.equal(await runGuarded(connection, sql), null, sql)
+        assert.equal(await count(), rows, sql)
+    }
 })
