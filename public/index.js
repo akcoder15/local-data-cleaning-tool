@@ -49,8 +49,9 @@ uploadButton.addEventListener('click', async () => {
   setStatus('Uploading…')
   try {
     const response = await fetch('/api/upload', { method: 'POST', body })
-    if (!response.ok) throw new Error(`Server responded ${response.status}`)
-    setStatus('Upload complete', 'success')
+    const payload = await response.json()
+    if (!response.ok) throw new Error(payload.error ?? `Server responded ${response.status}`)
+    setStatus(`${payload.rows} rows processed`, 'success')
   } catch (error) {
     setStatus(error.message, 'error')
   }
