@@ -75,6 +75,77 @@ async function profileTable() {
     }
 }
 
+// ---------------------------------------------------------------- rule-based cleaning (no model)
+
+const NUMBER_WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten']
+const MAX_CASE_VARIANT_COLUMN_DISTINCT = 50
+const MIN_NUMERIC_SHARE = 0.5
+
+const wordsToDigits = (expression) =>
+    NUMBER_WORDS.reduce((sql, word, digit) => `REPLACE(${sql}, '${word}', '${digit}')`, expression)
+
+async function textColumns() {
+    const columns = await queryJson('DESCRIBE data;')
+    return columns.filter((column) => column.column_type === 'VARCHAR').map((column) => column.column_name)
+}
+
+async function trimStep(name) {
+    const column = quote(name)
+    return { reason: `Trim whitespace in ${name}`, sql: `UPDATE data SET ${column} = TRIM(${column}) WHERE ${column} <> TRIM(${column});` }
+}
+
+// Unifies variants like 'uae' / 'UAE' to the most common spelling.
+async function caseStep(name) {
+    const column = quote(name)
+    const [{ distinct_values }] = await queryJson(`SELECT count(DISTINCT ${column}) AS distinct_values FROM data;`)
+    if (Number(distinct_values) > MAX_CASE_VARIANT_COLUMN_DISTINCT) return null
+    const [{ variants }] = await queryJson(
+        `SELECT count(*) - count(DISTINCT key) AS variants FROM (SELECT lower(${column}) AS key FROM data WHERE ${column} IS NOT NULL GROUP BY ${column});`
+    )
+    if (Number(variants) === 0) return null
+    return {
+        reason: `Unify capitalization in ${name}`,
+        sql: `UPDATE data SET ${column} = m.canonical FROM (
+            SELECT lower(${column}) AS key, arg_max(${column}, n) AS canonical
+            FROM (SELECT ${column}, count(*) AS n FROM data WHERE ${column} IS NOT NULL GROUP BY ${column})
+            GROUP BY key
+        ) m WHERE lower(data.${column}) = m.key AND data.${column} <> m.canonical;`
+    }
+}
+
+async function numericTextStep(name) {
+    const column = quote(name)
+    const [{ castable, filled }] = await queryJson(
+        `SELECT count(TRY_CAST(${column} AS DOUBLE)) AS castable, count(${column}) AS filled FROM data;`
+    )
+    if (Number(castable) === 0 || Number(castable) / Number(filled) < MIN_NUMERIC_SHARE) return null
+    const digits = `TRY_CAST(REGEXP_REPLACE(${wordsToDigits(`LOWER(${column})`)}, '[^0-9.-]', '', 'g') AS DOUBLE)`
+    return {
+        reason: `Convert ${name} from text to a number`,
+        sql: `ALTER TABLE data ALTER COLUMN ${column} TYPE DOUBLE USING CASE WHEN contains(${column}, '%') THEN ${digits} / 100 ELSE ${digits} END;`
+    }
+}
+
+const dedupeStep = {
+    reason: 'Remove exact duplicate rows',
+    sql: 'CREATE OR REPLACE TABLE data AS SELECT DISTINCT * FROM data;'
+}
+
+async function runRuleBasedCleaning(applied) {
+    const run = async (step) => {
+        if (!step) return
+        await connection.run(step.sql)
+        applied.push({ ...step, source: 'rules' })
+    }
+
+    for (const name of await textColumns()) await run(await trimStep(name))
+    for (const name of await textColumns()) await run(await caseStep(name))
+    for (const name of await textColumns()) await run(await numericTextStep(name))
+
+    const profile = await profileTable()
+    if (profile.duplicate_rows > 0) await run(dedupeStep)
+}
+
 // ---------------------------------------------------------------- routes
 
 app.use(express.static('public'))
@@ -84,9 +155,11 @@ app.post('/api/upload', upload.single('file'), async (req, res) => {
 
     try {
         await loadCsv(req.file.path)
+        const applied = []
+        await runRuleBasedCleaning(applied)
         const profile = await profileTable()
         const preview = await queryJson(`SELECT * FROM data LIMIT ${PREVIEW_ROWS};`)
-        res.json({ rows: profile.rows, profile, preview })
+        res.json({ rows: profile.rows, applied, profile, preview })
     } catch (error) {
         console.error(error)
         res.status(500).json({ error: error.message })
