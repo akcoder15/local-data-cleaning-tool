@@ -45,7 +45,7 @@ Rules:
 4. Output ONLY raw JSON with no markdown fences and no explanations. Each step has a "reason" string and a single-statement "sql" string. With nothing to fix, output exactly:
 { "steps": [] }`
 
-const FIX_PROMPT = `You fix broken DuckDB SQL. You receive a JSON object with the failing statement ("sql") and the exact error DuckDB returned ("error"). The statement runs against a table named 'data'.
+const FIX_PROMPT = `You fix broken DuckDB SQL. You receive a JSON object with the failing statement ("sql") and the exact problem ("error"): either the error DuckDB returned or a data-quality violation the statement caused. The statement runs against a table named 'data'.
 Return ONLY raw JSON, no markdown and no explanations: { "sql": "<the corrected single statement>" }
 Keep the original intent. Use DuckDB syntax only. Do not add new statements.`
 
@@ -56,7 +56,7 @@ const NOT_ALLOWED_MESSAGE =
 
 // Model-generated SQL may only modify the `data` table.
 const ALLOWED_SQL = /^(UPDATE data\b|DELETE FROM data\b|ALTER TABLE data\b|CREATE OR REPLACE TABLE data AS\b)/i
-const FORBIDDEN_SQL = /\b(read_\w+|copy|attach|detach|install|load|export|import|pragma|glob|httpfs)\b/i
+const FORBIDDEN_SQL = /\b(read_\w+|copy|attach|detach|install|load|export|import|pragma|glob|httpfs|data_backup)\b/i
 
 function isSafeSql(sql) {
     const statement = sql.trim().replace(/;$/, '')
@@ -269,6 +269,78 @@ async function runRuleBasedCleaning(applied) {
     if (profile.duplicate_rows > 0) await run(dedupeStep)
 }
 
+// ---------------------------------------------------------------- guard against valid-but-wrong SQL
+
+const NUMERIC_TYPE = /^(TINYINT|SMALLINT|INTEGER|BIGINT|HUGEINT|FLOAT|DOUBLE|DECIMAL)/
+const TEXT_GROWTH_LIMIT = 1.25
+const MEAN_SHIFT_LIMIT = 2
+
+async function tableMetrics(table) {
+    const columns = await queryJson(`DESCRIBE ${table};`)
+    const selects = ['count(*) AS rows']
+    columns.forEach(({ column_name: name, column_type: type }, index) => {
+        const column = quote(name)
+        selects.push(`count(*) - count(${column}) AS nulls_${index}`)
+        if (type === 'VARCHAR') selects.push(`avg(length(${column})) AS length_${index}`)
+        else if (NUMERIC_TYPE.test(type)) selects.push(`avg(${column}) AS mean_${index}`)
+    })
+    const [row] = await queryJson(`SELECT ${selects.join(', ')} FROM ${table};`)
+
+    const metrics = { rows: Number(row.rows), columns: {} }
+    columns.forEach(({ column_name: name }, index) => {
+        const toNumber = (value) => (value === null || value === undefined ? null : Number(value))
+        metrics.columns[name] = {
+            nulls: Number(row[`nulls_${index}`]),
+            meanLength: toNumber(row[`length_${index}`]),
+            mean: toNumber(row[`mean_${index}`])
+        }
+    })
+    return metrics
+}
+
+// Returns a message describing what the step broke, or null when the step looks safe.
+function findViolation(before, after, sql) {
+    const kind = sql.trim().split(/\s+/)[0].toUpperCase()
+    if (kind !== 'DELETE' && kind !== 'CREATE' && after.rows !== before.rows) {
+        return `Row count changed from ${before.rows} to ${after.rows}; only DELETE or CREATE OR REPLACE TABLE may change rows`
+    }
+    if (kind === 'ALTER') return null
+
+    for (const [name, was] of Object.entries(before.columns)) {
+        const now = after.columns[name]
+        if (!now) return `Column "${name}" was removed`
+        if (now.nulls > was.nulls) {
+            return `Column "${name}" gained ${now.nulls - was.nulls} NULL values; never replace existing values with NULL`
+        }
+        if (was.meanLength && now.meanLength > was.meanLength * TEXT_GROWTH_LIMIT) {
+            return `Values in "${name}" got longer (average length ${was.meanLength.toFixed(1)} to ${now.meanLength.toFixed(1)}); do not append or duplicate text`
+        }
+        if (was.mean && now.mean !== null) {
+            const ratio = now.mean / was.mean
+            if (ratio > MEAN_SHIFT_LIMIT || ratio < 1 / MEAN_SHIFT_LIMIT) {
+                return `The average of "${name}" changed from ${was.mean.toFixed(3)} to ${now.mean.toFixed(3)}; numeric values were scaled or altered`
+            }
+        }
+    }
+    return null
+}
+
+// Runs sql; restores the table and returns the problem if it fails or breaks the guard.
+async function runGuarded(sql) {
+    await connection.run('CREATE OR REPLACE TABLE data_backup AS SELECT * FROM data;')
+    try {
+        const before = await tableMetrics('data_backup')
+        await connection.run(sql)
+        const violation = findViolation(before, await tableMetrics('data'), sql)
+        if (!violation) return null
+        await connection.run('CREATE OR REPLACE TABLE data AS SELECT * FROM data_backup;')
+        return `Violation: ${violation}`
+    } catch (error) {
+        await connection.run('CREATE OR REPLACE TABLE data AS SELECT * FROM data_backup;')
+        return error.message
+    }
+}
+
 // ---------------------------------------------------------------- model calls
 
 async function requestCleaningSteps(profile) {
@@ -314,12 +386,9 @@ async function runStepWithRetries(step) {
             lastError = NOT_ALLOWED_MESSAGE
             continue
         }
-        try {
-            await connection.run(sql)
-            return { ok: true, sql, retries: attempt }
-        } catch (error) {
-            lastError = error.message
-        }
+        const problem = await runGuarded(sql)
+        if (!problem) return { ok: true, sql, retries: attempt }
+        lastError = problem
     }
     return { ok: false, sql, error: lastError }
 }
