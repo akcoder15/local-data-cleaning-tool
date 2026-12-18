@@ -10,6 +10,8 @@ import { isSafeSql, runGuarded, toDuckPath, lockDownFileAccess } from './sqlGuar
 
 const PROJECT_DIR = import.meta.dirname
 const PORT = Number(process.env.PORT ?? 8000)
+// Loopback only: the tool has no login, so it must not be reachable from the network unless HOST says so.
+const HOST = process.env.HOST ?? '127.0.0.1'
 const MODEL = process.env.OLLAMA_MODEL ?? 'qwen2.5-coder:3b'
 const PREVIEW_ROWS = 5
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024
@@ -374,7 +376,17 @@ async function runJob(job, uploadedPath) {
 
 // ---------------------------------------------------------------- routes
 
+// Browsers attach Origin to cross-site requests, so a web page on another site cannot upload files here.
+function rejectCrossOrigin(req, res, next) {
+    const { origin, host } = req.headers
+    if (!origin) return next()
+    const originHost = URL.canParse(origin) ? new URL(origin).host : null
+    if (originHost === host) return next()
+    res.status(403).json({ error: 'Cross-origin requests are not allowed' })
+}
+
 app.use(express.static(PUBLIC_DIR))
+app.use('/api', rejectCrossOrigin)
 
 app.post('/api/upload', upload.single('file'), (req, res) => {
     if (!req.file) return res.status(400).json({ error: 'No file uploaded' })
@@ -400,4 +412,4 @@ app.use((error, _req, res, _next) => {
     res.status(400).json({ error: error.message })
 })
 
-app.listen(PORT, () => console.log(`App listening on port ${PORT}`))
+app.listen(PORT, HOST, () => console.log(`App listening on http://${HOST}:${PORT}`))
