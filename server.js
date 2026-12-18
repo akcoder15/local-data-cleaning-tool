@@ -1,4 +1,5 @@
 import express from 'express'
+import OpenAI from 'openai'
 import multer from 'multer'
 import { unlink } from 'node:fs/promises'
 import path from 'node:path'
@@ -6,8 +7,11 @@ import { DuckDBInstance } from '@duckdb/node-api'
 import { inferDateFormats } from './dateFormats.js'
 
 const PORT = 8000
+const MODEL = 'qwen2.5-coder:3b'
 const PREVIEW_ROWS = 5
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+const MAX_MODEL_STEPS = 10
+const MAX_FIX_ATTEMPTS = 3
 
 const app = express()
 const upload = multer({
@@ -17,8 +21,61 @@ const upload = multer({
         callback(path.extname(file.originalname).toLowerCase() === '.csv' ? null : new Error('Only .csv files are accepted'), true)
 })
 
+const client = new OpenAI({
+    // 127.0.0.1, not localhost: here localhost resolves to the Windows Ollama (::1), while the CLI and qwen2.5-coder live behind 127.0.0.1 (WSL).
+    baseURL: 'http://127.0.0.1:11434/v1',
+    apiKey: 'ollama'
+})
+
 const instance = await DuckDBInstance.create(':memory:')
 const connection = await instance.connect()
+
+// ---------------------------------------------------------------- prompts
+
+const SYSTEM_PROMPT = `You are a deterministic DuckDB SQL data-cleaning assistant.
+You receive a JSON profile of a DuckDB table named 'data': row count, duplicate row count, and per column the type, null count, distinct count, and either every value with its count (few distinct values) or sample values.
+Trimming, case unification, date parsing, duplicate removal and text-to-number conversion have ALREADY been done. Only fix clear problems that remain, and return an empty list if you are not sure.
+
+Return ONLY a valid JSON object containing an ordered list of DuckDB SQL statements. Return an empty list when nothing needs fixing.
+
+Rules:
+1. Use DuckDB syntax only. DuckDB has no ctid. Each step is exactly one statement and only modifies the table 'data'.
+2. Never invent data, never replace existing values with NULL, never append or duplicate text.
+3. Never drop columns unless they are 100% empty or the user says so.
+4. Output ONLY raw JSON with no markdown fences and no explanations. Each step has a "reason" string and a single-statement "sql" string. With nothing to fix, output exactly:
+{ "steps": [] }`
+
+const FIX_PROMPT = `You fix broken DuckDB SQL. You receive a JSON object with the failing statement ("sql") and the exact error DuckDB returned ("error"). The statement runs against a table named 'data'.
+Return ONLY raw JSON, no markdown and no explanations: { "sql": "<the corrected single statement>" }
+Keep the original intent. Use DuckDB syntax only. Do not add new statements.`
+
+const NOT_ALLOWED_MESSAGE =
+    'Rejected: only a single UPDATE data, DELETE FROM data, ALTER TABLE data or CREATE OR REPLACE TABLE data AS statement is allowed'
+
+// ---------------------------------------------------------------- SQL safety
+
+// Model-generated SQL may only modify the `data` table.
+const ALLOWED_SQL = /^(UPDATE data\b|DELETE FROM data\b|ALTER TABLE data\b|CREATE OR REPLACE TABLE data AS\b)/i
+const FORBIDDEN_SQL = /\b(read_\w+|copy|attach|detach|install|load|export|import|pragma|glob|httpfs)\b/i
+
+function isSafeSql(sql) {
+    const statement = sql.trim().replace(/;$/, '')
+    return ALLOWED_SQL.test(statement) && !statement.includes(';') && !FORBIDDEN_SQL.test(statement)
+}
+
+function parseModelJson(modelOutput) {
+    const json = modelOutput
+        .replace(/<think>[\s\S]*?<\/think>/g, '')
+        .replace(/```json|```/g, '')
+        .trim()
+    return JSON.parse(json)
+}
+
+function parseSteps(modelOutput) {
+    const parsed = parseModelJson(modelOutput)
+    if (!Array.isArray(parsed.steps)) throw new Error('Model response has no "steps" array')
+    return parsed.steps
+}
 
 // ---------------------------------------------------------------- DuckDB helpers
 
@@ -212,6 +269,70 @@ async function runRuleBasedCleaning(applied) {
     if (profile.duplicate_rows > 0) await run(dedupeStep)
 }
 
+// ---------------------------------------------------------------- model calls
+
+async function requestCleaningSteps(profile) {
+    const response = await client.chat.completions.create({
+        model: MODEL,
+        temperature: 0,
+        response_format: { type: 'json_object' },
+        messages: [
+            { role: 'system', content: SYSTEM_PROMPT },
+            { role: 'user', content: JSON.stringify(profile) }
+        ]
+    })
+    return parseSteps(response.choices[0].message.content)
+}
+
+async function requestFixedSql(sql, error) {
+    const response = await client.chat.completions.create({
+        model: MODEL,
+        temperature: 0,
+        response_format: { type: 'json_object' },
+        messages: [
+            { role: 'system', content: FIX_PROMPT },
+            { role: 'user', content: JSON.stringify({ sql, error }) }
+        ]
+    })
+    return parseModelJson(response.choices[0].message.content).sql
+}
+
+// On failure, sends only the broken SQL and its exact problem back to the model.
+async function runStepWithRetries(step) {
+    let sql = step?.sql
+    let lastError = ''
+    for (let attempt = 0; attempt <= MAX_FIX_ATTEMPTS; attempt++) {
+        if (attempt > 0) {
+            try {
+                sql = await requestFixedSql(sql, lastError)
+            } catch (error) {
+                lastError = `Model returned an unusable fix: ${error.message}`
+                continue
+            }
+        }
+        if (typeof sql !== 'string' || !isSafeSql(sql)) {
+            lastError = NOT_ALLOWED_MESSAGE
+            continue
+        }
+        try {
+            await connection.run(sql)
+            return { ok: true, sql, retries: attempt }
+        } catch (error) {
+            lastError = error.message
+        }
+    }
+    return { ok: false, sql, error: lastError }
+}
+
+async function runModelCleaning(applied, skipped) {
+    const steps = (await requestCleaningSteps(await profileTable())).slice(0, MAX_MODEL_STEPS)
+    for (const step of steps) {
+        const result = await runStepWithRetries(step)
+        if (result.ok) applied.push({ reason: step?.reason, sql: result.sql, retries: result.retries, source: 'model' })
+        else skipped.push({ reason: step?.reason, sql: result.sql, error: result.error })
+    }
+}
+
 // ---------------------------------------------------------------- routes
 
 app.use(express.static('public'))
@@ -222,10 +343,12 @@ app.post('/api/upload', upload.single('file'), async (req, res) => {
     try {
         await loadCsv(req.file.path)
         const applied = []
+        const skipped = []
         await runRuleBasedCleaning(applied)
+        await runModelCleaning(applied, skipped)
         const profile = await profileTable()
         const preview = await queryJson(`SELECT * FROM data LIMIT ${PREVIEW_ROWS};`)
-        res.json({ rows: profile.rows, applied, profile, preview })
+        res.json({ rows: profile.rows, applied, skipped, profile, preview })
     } catch (error) {
         console.error(error)
         res.status(500).json({ error: error.message })
