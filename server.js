@@ -19,6 +19,7 @@ const MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 const MAX_MODEL_STEPS = 10
 const MAX_FIX_ATTEMPTS = 3
 const MAX_JOBS_KEPT = 5
+const MAX_ACTIVE_JOBS = 3
 const PUBLIC_DIR = path.join(PROJECT_DIR, 'public')
 const UPLOAD_DIR = path.join(PROJECT_DIR, 'uploads')
 const CLEANED_DIR = path.join(PROJECT_DIR, 'cleaned')
@@ -348,12 +349,17 @@ async function runModelCleaning(job) {
 const jobs = new Map()
 let queue = Promise.resolve()
 
+const isFinished = (job) => job.status === 'done' || job.status === 'error'
+const activeJobCount = () => [...jobs.values()].filter((job) => !isFinished(job)).length
+
 function createJob() {
     const job = { id: randomUUID(), status: 'queued', stage: 'Queued', applied: [], skipped: [], preview: null, error: null }
     jobs.set(job.id, job)
-    for (const [oldId] of [...jobs].slice(0, Math.max(0, jobs.size - MAX_JOBS_KEPT))) {
-        unlink(cleanedPath(oldId)).catch(() => {})
-        jobs.delete(oldId)
+    // Only finished jobs are dropped (oldest first); a queued or running job must stay reachable for its page.
+    const finished = [...jobs.values()].filter(isFinished)
+    for (const old of finished.slice(0, Math.max(0, jobs.size - MAX_JOBS_KEPT))) {
+        unlink(cleanedPath(old.id)).catch(() => {})
+        jobs.delete(old.id)
     }
     return job
 }
@@ -416,8 +422,12 @@ function receiveFile(req, res, next) {
     })
 }
 
-app.post('/api/upload', receiveFile, (req, res) => {
+app.post('/api/upload', receiveFile, async (req, res) => {
     if (!req.file) return res.status(400).json({ error: 'No file uploaded' })
+    if (activeJobCount() >= MAX_ACTIVE_JOBS) {
+        await unlink(req.file.path).catch(() => {})
+        throw new ClientError('Too many files are being cleaned; try again in a moment', 429)
+    }
     const job = createJob()
     queue = queue.then(() => runJob(job, req.file.path))
     res.status(202).json({ jobId: job.id })
