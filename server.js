@@ -370,7 +370,13 @@ async function runJob(job, uploadedPath) {
         await runRuleBasedCleaning(job)
 
         job.stage = 'Asking the model for remaining fixes'
-        await runModelCleaning(job)
+        try {
+            await runModelCleaning(job)
+        } catch (error) {
+            // The rule-based result is still good; losing it because the model is down would waste the whole run.
+            console.error(error)
+            job.skipped.push({ reason: 'Model cleaning failed; only the rule-based steps were applied', error: error.message })
+        }
 
         job.preview = await queryJson(`SELECT * FROM data LIMIT ${PREVIEW_ROWS};`)
         await connection.run(`COPY data TO '${toDuckPath(cleanedPath(job.id))}' (FORMAT CSV, HEADER);`)
