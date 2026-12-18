@@ -1,7 +1,8 @@
 import express from 'express'
 import OpenAI from 'openai'
 import multer from 'multer'
-import { unlink } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { mkdir, unlink } from 'node:fs/promises'
 import path from 'node:path'
 import { DuckDBInstance } from '@duckdb/node-api'
 import { inferDateFormats } from './dateFormats.js'
@@ -12,6 +13,8 @@ const PREVIEW_ROWS = 5
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 const MAX_MODEL_STEPS = 10
 const MAX_FIX_ATTEMPTS = 3
+const MAX_JOBS_KEPT = 5
+const CLEANED_DIR = 'cleaned'
 
 const app = express()
 const upload = multer({
@@ -29,6 +32,7 @@ const client = new OpenAI({
 
 const instance = await DuckDBInstance.create(':memory:')
 const connection = await instance.connect()
+await mkdir(CLEANED_DIR, { recursive: true })
 
 // ---------------------------------------------------------------- prompts
 
@@ -251,11 +255,11 @@ const dedupeStep = {
     sql: 'CREATE OR REPLACE TABLE data AS SELECT DISTINCT * FROM data;'
 }
 
-async function runRuleBasedCleaning(applied) {
+async function runRuleBasedCleaning(job) {
     const run = async (step) => {
         if (!step) return
         await connection.run(step.sql)
-        applied.push({ ...step, source: 'rules' })
+        job.applied.push({ ...step, source: 'rules' })
     }
 
     for (const name of await textColumns()) await run(await trimStep(name))
@@ -393,12 +397,57 @@ async function runStepWithRetries(step) {
     return { ok: false, sql, error: lastError }
 }
 
-async function runModelCleaning(applied, skipped) {
+async function runModelCleaning(job) {
     const steps = (await requestCleaningSteps(await profileTable())).slice(0, MAX_MODEL_STEPS)
     for (const step of steps) {
+        job.stage = `Model step: ${step?.reason ?? 'unnamed'}`
         const result = await runStepWithRetries(step)
-        if (result.ok) applied.push({ reason: step?.reason, sql: result.sql, retries: result.retries, source: 'model' })
-        else skipped.push({ reason: step?.reason, sql: result.sql, error: result.error })
+        if (result.ok) job.applied.push({ reason: step?.reason, sql: result.sql, retries: result.retries, source: 'model' })
+        else job.skipped.push({ reason: step?.reason, sql: result.sql, error: result.error })
+    }
+}
+
+// ---------------------------------------------------------------- jobs
+
+const jobs = new Map()
+let queue = Promise.resolve()
+
+function createJob() {
+    const job = { id: randomUUID(), status: 'queued', stage: 'Queued', applied: [], skipped: [], preview: null, error: null }
+    jobs.set(job.id, job)
+    for (const [oldId] of [...jobs].slice(0, Math.max(0, jobs.size - MAX_JOBS_KEPT))) {
+        unlink(cleanedPath(oldId)).catch(() => {})
+        jobs.delete(oldId)
+    }
+    return job
+}
+
+const cleanedPath = (jobId) => path.resolve(CLEANED_DIR, `${jobId}.csv`)
+
+async function runJob(job, uploadedPath) {
+    try {
+        job.status = 'running'
+        job.stage = 'Loading file'
+        await loadCsv(uploadedPath)
+
+        job.stage = 'Applying rule-based cleaning'
+        await runRuleBasedCleaning(job)
+
+        job.stage = 'Asking the model for remaining fixes'
+        await runModelCleaning(job)
+
+        job.preview = await queryJson(`SELECT * FROM data LIMIT ${PREVIEW_ROWS};`)
+        const outputPath = cleanedPath(job.id).replaceAll('\\', '/').replaceAll("'", "''")
+        await connection.run(`COPY data TO '${outputPath}' (FORMAT CSV, HEADER);`)
+        job.status = 'done'
+        job.stage = 'Done'
+    } catch (error) {
+        console.error(error)
+        job.status = 'error'
+        job.error = error.message
+    } finally {
+        await connection.run('DROP TABLE IF EXISTS data_backup;').catch(() => {})
+        await unlink(uploadedPath).catch(() => {})
     }
 }
 
@@ -406,24 +455,23 @@ async function runModelCleaning(applied, skipped) {
 
 app.use(express.static('public'))
 
-app.post('/api/upload', upload.single('file'), async (req, res) => {
+app.post('/api/upload', upload.single('file'), (req, res) => {
     if (!req.file) return res.status(400).json({ error: 'No file uploaded' })
+    const job = createJob()
+    queue = queue.then(() => runJob(job, req.file.path))
+    res.status(202).json({ jobId: job.id })
+})
 
-    try {
-        await loadCsv(req.file.path)
-        const applied = []
-        const skipped = []
-        await runRuleBasedCleaning(applied)
-        await runModelCleaning(applied, skipped)
-        const profile = await profileTable()
-        const preview = await queryJson(`SELECT * FROM data LIMIT ${PREVIEW_ROWS};`)
-        res.json({ rows: profile.rows, applied, skipped, profile, preview })
-    } catch (error) {
-        console.error(error)
-        res.status(500).json({ error: error.message })
-    } finally {
-        await unlink(req.file.path).catch(() => {})
-    }
+app.get('/api/jobs/:id', (req, res) => {
+    const job = jobs.get(req.params.id)
+    if (!job) return res.status(404).json({ error: 'Unknown job' })
+    res.json(job)
+})
+
+app.get('/api/jobs/:id/download', (req, res) => {
+    const job = jobs.get(req.params.id)
+    if (!job || job.status !== 'done') return res.status(404).json({ error: 'No cleaned file for this job' })
+    res.download(cleanedPath(job.id), 'cleaned.csv')
 })
 
 // Express identifies error handlers by their 4-argument signature, so the unused ones must stay.
