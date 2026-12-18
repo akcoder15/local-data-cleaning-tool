@@ -5,9 +5,30 @@
 const ALLOWED_SQL = /^(UPDATE data\b|DELETE FROM data\b|ALTER TABLE data\b|CREATE OR REPLACE TABLE data AS\b)/i
 const FORBIDDEN_SQL = /\b(read_\w+|copy|attach|detach|install|load|export|import|pragma|glob|httpfs|data_backup)\b/i
 
+// Blanks out string literals and quoted identifiers so that data values ('Export') and column names
+// ("import") are not mistaken for keywords. A quoted reference to the backup table is kept visible.
+function withoutQuotedText(statement) {
+    return statement.replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"/g, (quoted) => {
+        if (quoted.startsWith("'")) return "''"
+        return /^"data_backup"$/i.test(quoted) ? 'data_backup' : '""'
+    })
+}
+
 export function isSafeSql(sql) {
     const statement = sql.trim().replace(/;$/, '')
-    return ALLOWED_SQL.test(statement) && !statement.includes(';') && !FORBIDDEN_SQL.test(statement)
+    return ALLOWED_SQL.test(statement) && !statement.includes(';') && !FORBIDDEN_SQL.test(withoutQuotedText(statement))
+}
+
+// Path in the form DuckDB expects inside a quoted SQL string.
+export const toDuckPath = (filePath) => filePath.replaceAll('\\', '/').replaceAll("'", "''")
+
+// The keyword check above can be bypassed (for example FROM 'file.csv' reads a file without any keyword),
+// so the engine itself is told to refuse every file outside the given folders. This cannot be undone
+// while the database is open.
+export async function lockDownFileAccess(connection, allowedDirectories) {
+    const list = allowedDirectories.map((directory) => `'${toDuckPath(directory)}'`).join(', ')
+    await connection.run(`SET allowed_directories=[${list}];`)
+    await connection.run('SET enable_external_access=false;')
 }
 
 const TEXT_GROWTH_LIMIT = 1.25

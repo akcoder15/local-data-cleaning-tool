@@ -6,7 +6,7 @@ import { mkdir, unlink } from 'node:fs/promises'
 import path from 'node:path'
 import { DuckDBInstance } from '@duckdb/node-api'
 import { inferDateFormats } from './dateFormats.js'
-import { isSafeSql, findViolation } from './sqlGuard.js'
+import { isSafeSql, findViolation, toDuckPath, lockDownFileAccess } from './sqlGuard.js'
 
 const PROJECT_DIR = import.meta.dirname
 const PORT = Number(process.env.PORT ?? 8000)
@@ -36,7 +36,9 @@ const client = new OpenAI({
 
 const instance = await DuckDBInstance.create(':memory:')
 const connection = await instance.connect()
+await mkdir(UPLOAD_DIR, { recursive: true })
 await mkdir(CLEANED_DIR, { recursive: true })
+await lockDownFileAccess(connection, [UPLOAD_DIR, CLEANED_DIR])
 
 // ---------------------------------------------------------------- prompts
 
@@ -85,8 +87,7 @@ async function queryJson(sql) {
 }
 
 async function loadCsv(filePath) {
-    const escapedPath = filePath.replaceAll('\\', '/').replaceAll("'", "''")
-    await connection.run(`CREATE OR REPLACE TABLE data AS SELECT * FROM read_csv_auto('${escapedPath}');`)
+    await connection.run(`CREATE OR REPLACE TABLE data AS SELECT * FROM read_csv_auto('${toDuckPath(filePath)}');`)
 }
 
 async function profileColumn({ column_name: name, column_type: type }) {
@@ -400,8 +401,7 @@ async function runJob(job, uploadedPath) {
         await runModelCleaning(job)
 
         job.preview = await queryJson(`SELECT * FROM data LIMIT ${PREVIEW_ROWS};`)
-        const outputPath = cleanedPath(job.id).replaceAll('\\', '/').replaceAll("'", "''")
-        await connection.run(`COPY data TO '${outputPath}' (FORMAT CSV, HEADER);`)
+        await connection.run(`COPY data TO '${toDuckPath(cleanedPath(job.id))}' (FORMAT CSV, HEADER);`)
         job.status = 'done'
         job.stage = 'Done'
     } catch (error) {
