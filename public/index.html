@@ -27,6 +27,25 @@
 
   <button id="upload" disabled>Upload</button>
   <p class="status" id="status" role="status"></p>
+
+  <section class="results" id="results" hidden>
+    <details class="steps">
+      <summary id="applied-count"></summary>
+      <ul id="applied-list"></ul>
+    </details>
+
+    <div class="steps" id="skipped" hidden>
+      <h2>Skipped</h2>
+      <ul id="skipped-list"></ul>
+    </div>
+
+    <h2>Preview</h2>
+    <div class="table-wrap">
+      <table id="preview"></table>
+    </div>
+
+    <a class="button" id="download" href="#" download>Download cleaned CSV</a>
+  </section>
 </main>
 <script src="index.js"></script>
 </body>
