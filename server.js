@@ -22,12 +22,20 @@ const PUBLIC_DIR = path.join(PROJECT_DIR, 'public')
 const UPLOAD_DIR = path.join(PROJECT_DIR, 'uploads')
 const CLEANED_DIR = path.join(PROJECT_DIR, 'cleaned')
 
+// An error the caller caused and may be told about; anything else is reported as a generic 500.
+class ClientError extends Error {
+    constructor(message, status = 400) {
+        super(message)
+        this.status = status
+    }
+}
+
 const app = express()
 const upload = multer({
     dest: UPLOAD_DIR,
     limits: { fileSize: MAX_UPLOAD_BYTES },
     fileFilter: (req, file, callback) =>
-        callback(path.extname(file.originalname).toLowerCase() === '.csv' ? null : new Error('Only .csv files are accepted'), true)
+        callback(path.extname(file.originalname).toLowerCase() === '.csv' ? null : new ClientError('Only .csv files are accepted'), true)
 })
 
 const client = new OpenAI({
@@ -388,7 +396,17 @@ function rejectCrossOrigin(req, res, next) {
 app.use(express.static(PUBLIC_DIR))
 app.use('/api', rejectCrossOrigin)
 
-app.post('/api/upload', upload.single('file'), (req, res) => {
+// Parse errors from a broken multipart body are the client's fault; failures to write the file (disk full,
+// folder missing) are system errors and stay 500.
+function receiveFile(req, res, next) {
+    upload.single('file')(req, res, (error) => {
+        const isOurs = error instanceof ClientError || error instanceof multer.MulterError
+        const isSystemError = typeof error?.errno === 'number' || typeof error?.syscall === 'string'
+        next(error && !isOurs && !isSystemError ? new ClientError('Malformed upload') : error)
+    })
+}
+
+app.post('/api/upload', receiveFile, (req, res) => {
     if (!req.file) return res.status(400).json({ error: 'No file uploaded' })
     const job = createJob()
     queue = queue.then(() => runJob(job, req.file.path))
@@ -409,7 +427,14 @@ app.get('/api/jobs/:id/download', (req, res) => {
 
 // Express identifies error handlers by their 4-argument signature, so the unused ones must stay.
 app.use((error, _req, res, _next) => {
-    res.status(400).json({ error: error.message })
+    if (error instanceof multer.MulterError) {
+        const tooLarge = error.code === 'LIMIT_FILE_SIZE'
+        const message = tooLarge ? `File is larger than ${MAX_UPLOAD_BYTES / 1024 / 1024} MB` : error.message
+        return res.status(tooLarge ? 413 : 400).json({ error: message })
+    }
+    if (error instanceof ClientError) return res.status(error.status).json({ error: error.message })
+    console.error(error)
+    res.status(500).json({ error: 'Internal server error' })
 })
 
 app.listen(PORT, HOST, () => console.log(`App listening on http://${HOST}:${PORT}`))
